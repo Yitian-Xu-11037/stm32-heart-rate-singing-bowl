@@ -1,0 +1,14 @@
+/stm32/Drivers/
+/stm32/MDK-ARM/HeartRateServo/
+/stm32/MDK-ARM/Listings/
+*.uvguix.*
+*.uvoptx
+*.axf
+*.elf
+*.hex
+*.bin
+*.log
+.env
+.env.*
+/build/
+
