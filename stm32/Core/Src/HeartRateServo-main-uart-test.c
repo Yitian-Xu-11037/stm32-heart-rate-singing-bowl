@@ -73,11 +73,6 @@ volatile HAL_StatusTypeDef pca_status = HAL_ERROR;
 volatile uint32_t pca_recovery_successes = 0U;
 static uint32_t pca_last_attempt_ms;
 #define PCA_RETRY_INTERVAL_MS 750U
-#define SERVO_REST_TICKS 307U
-#define SERVO_STRIKE_TICKS 130U
-/* Shorter swings use intermediate positions within the original travel. */
-#define SERVO_LIGHT_START_TICKS 215U
-#define SERVO_MEDIUM_START_TICKS 260U
 #define SERVO_RETURN_DELAY_MS 150U
 #define SERVO_MIN_BPM 50U
 #define SERVO_MAX_BPM 120U
@@ -96,6 +91,47 @@ static uint32_t pca_last_attempt_ms;
 #define SERVO_SESSION_DEFAULT_MINUTES 5U
 #define SERVO_SESSION_MAX_MINUTES 15U
 #define MS_PER_MINUTE 60000U
+
+typedef enum
+{
+    SERVO_LEFT,
+    SERVO_RIGHT,
+    SERVO_CHANNEL_COUNT
+} ServoChannel;
+
+typedef enum
+{
+    BOWL_LEFT,
+    BOWL_RIGHT,
+    BOWL_ALTERNATE,
+    BOWL_PATTERN_COUNT
+} BowlPattern;
+
+typedef enum
+{
+    STRIKE_LIGHT,
+    STRIKE_MEDIUM,
+    STRIKE_HIGH
+} StrikeAmplitude;
+
+typedef struct
+{
+    uint16_t park_ticks;
+    uint16_t strike_ticks;
+    uint16_t start_ticks[3];
+} ServoTravel;
+
+static const ServoTravel servo_travel[SERVO_CHANNEL_COUNT] = {
+    [SERVO_LEFT] = {307U, 130U, {215U, 260U, 307U}},
+    [SERVO_RIGHT] = {307U, 130U, {215U, 260U, 307U}}
+};
+static const char *const bowl_pattern_names[BOWL_PATTERN_COUNT] = {"LEFT", "RIGHT", "ALT"};
+static BowlPattern bowl_pattern = BOWL_LEFT;
+static StrikeAmplitude strike_amplitude = STRIKE_HIGH;
+static ServoChannel servo_next_channel = SERVO_LEFT;
+static ServoChannel servo_striking_channel = SERVO_CHANNEL_COUNT;
+static uint16_t servo_position_ticks[SERVO_CHANNEL_COUNT];
+static uint8_t servo_right_engaged;
 
 static uint16_t servo_base_interval_ms = SERVO_MIN_INTERVAL_MS;
 static uint16_t servo_manual_interval_ms = 900U;
@@ -123,14 +159,12 @@ typedef struct
     uint8_t manual;
     uint8_t motion;
     uint8_t timer_setting;
+    uint8_t pattern;
 } OLED_DisplayState;
 
 static OLED_DisplayState oled_displayed;
 static uint32_t servo_last_strike_ms;
 static uint8_t servo_timing_active;
-static uint8_t servo_extended;
-static uint16_t servo_swing_start_ticks = SERVO_REST_TICKS;
-static uint16_t servo_ready_ticks = SERVO_REST_TICKS;
 volatile uint32_t servo_interval_ms = 0U;
 /* USER CODE END PV */
 
@@ -267,6 +301,18 @@ static void Servo_ResetSession(void)
     servo_bpm_tracking = 0U;
     servo_has_live_bpm = 0U;
     servo_paused = 0U;
+    servo_timing_active = 0U;
+    servo_next_channel = SERVO_LEFT;
+}
+
+static void Servo_SelectBowlPattern(BowlPattern pattern)
+{
+    if (bowl_pattern != pattern)
+    {
+        bowl_pattern = pattern;
+        servo_timing_active = 0U;
+        servo_next_channel = SERVO_LEFT;
+    }
 }
 
 static void ControlSerial_Update(void)
@@ -308,6 +354,24 @@ static void ControlSerial_Update(void)
     {
         snprintf(reply, sizeof(reply), "OK DONE %lu\r\n", (unsigned long)servo_completed_sessions);
         text = reply;
+    }
+    else if (strcmp(command, "GET BOWL") == 0)
+    {
+        snprintf(reply, sizeof(reply), "OK BOWL %s\r\n", bowl_pattern_names[bowl_pattern]);
+        text = reply;
+    }
+    else if (strncmp(command, "BOWL ", 5U) == 0)
+    {
+        for (BowlPattern pattern = BOWL_LEFT; pattern < BOWL_PATTERN_COUNT; pattern++)
+        {
+            if (strcmp(command + 5U, bowl_pattern_names[pattern]) == 0)
+            {
+                Servo_SelectBowlPattern(pattern);
+                snprintf(reply, sizeof(reply), "OK BOWL %s\r\n", bowl_pattern_names[pattern]);
+                text = reply;
+                break;
+            }
+        }
     }
     else if (strcmp(command, "PAUSE") == 0 || strcmp(command, "RESUME") == 0)
     {
@@ -359,17 +423,17 @@ static void ControlSerial_Update(void)
     }
     else if (strcmp(command, "AMP LOW") == 0)
     {
-        servo_swing_start_ticks = SERVO_LIGHT_START_TICKS;
+        strike_amplitude = STRIKE_LIGHT;
         text = "OK AMP LOW\r\n";
     }
     else if (strcmp(command, "AMP MID") == 0)
     {
-        servo_swing_start_ticks = SERVO_MEDIUM_START_TICKS;
+        strike_amplitude = STRIKE_MEDIUM;
         text = "OK AMP MID\r\n";
     }
     else if (strcmp(command, "AMP HIGH") == 0)
     {
-        servo_swing_start_ticks = SERVO_REST_TICKS;
+        strike_amplitude = STRIKE_HIGH;
         text = "OK AMP HIGH\r\n";
     }
     else if (strcmp(command, "GET HR") == 0)
@@ -505,6 +569,11 @@ static void ServoButtons_Update(uint32_t now)
             {
                 servo_timer_setting ^= 1U;
             }
+            else if (gesture_buttons == SERVO_FASTER_PIN && !servo_timer_setting &&
+                     now - first_pressed_ms >= SERVO_LONG_PRESS_MS)
+            {
+                Servo_SelectBowlPattern((BowlPattern)((bowl_pattern + 1U) % BOWL_PATTERN_COUNT));
+            }
             else if (gesture_buttons != 0U)
             {
                 Servo_AdjustSetting(gesture_buttons);
@@ -545,26 +614,35 @@ static void ServoButtons_Update(uint32_t now)
     }
 }
 
-static HAL_StatusTypeDef PCA9685_SetCH0(uint16_t pulse_ticks)
+static HAL_StatusTypeDef PCA9685_WriteChannel(ServoChannel channel, uint16_t pulse_ticks)
 {
     uint8_t pwm[4] = {
         0x00, 0x00,
         (uint8_t)(pulse_ticks & 0xFFU),
-        (uint8_t)((pulse_ticks >> 8) & 0x0FU)
+        pulse_ticks == 0U ? 0x10U : (uint8_t)((pulse_ticks >> 8) & 0x0FU)
     };
 
+    if (channel == SERVO_RIGHT && pulse_ticks != 0U)
+    {
+        servo_right_engaged = 1U;
+    }
     pca_last_attempt_ms = HAL_GetTick();
-    return HAL_I2C_Mem_Write(
-        &hi2c1, PCA9685_ADDR_HAL, 0x06, I2C_MEMADD_SIZE_8BIT, pwm, sizeof(pwm), 20);
+    const uint16_t reg = (uint16_t)(0x06U + 4U * (unsigned)channel);
+    const HAL_StatusTypeDef status = HAL_I2C_Mem_Write(
+        &hi2c1, PCA9685_ADDR_HAL, reg, I2C_MEMADD_SIZE_8BIT, pwm, sizeof(pwm), 20);
+    if (status == HAL_OK)
+    {
+        servo_position_ticks[channel] = pulse_ticks;
+    }
+    return status;
 }
 
-static HAL_StatusTypeDef PCA9685_StartCH0(uint16_t pulse_ticks)
+static HAL_StatusTypeDef PCA9685_StartOutputs(void)
 {
     static const uint8_t setup[][2] = {
         {0x00, 0x30}, /* Sleep, enable auto-increment */
         {0xFE, 0x79}, /* Approximately 50 Hz */
-        {0x01, 0x04}, /* Push-pull output */
-        {0x00, 0x20}  /* Wake up */
+        {0x01, 0x04}  /* Push-pull output */
     };
 
     pca_last_attempt_ms = HAL_GetTick();
@@ -579,8 +657,23 @@ static HAL_StatusTypeDef PCA9685_StartCH0(uint16_t pulse_ticks)
         }
     }
 
-    HAL_Delay(1);
-    return PCA9685_SetCH0(pulse_ticks);
+    HAL_StatusTypeDef status = PCA9685_WriteChannel(SERVO_LEFT, servo_travel[SERVO_LEFT].park_ticks);
+    if (status == HAL_OK)
+    {
+        const uint16_t right_ticks = servo_right_engaged ? servo_travel[SERVO_RIGHT].park_ticks : 0U;
+        status = PCA9685_WriteChannel(SERVO_RIGHT, right_ticks);
+    }
+    if (status != HAL_OK)
+    {
+        return status;
+    }
+    uint8_t wake = 0x20U;
+    status = HAL_I2C_Mem_Write(&hi2c1, PCA9685_ADDR_HAL, 0x00U, I2C_MEMADD_SIZE_8BIT, &wake, 1U, 20U);
+    if (status == HAL_OK)
+    {
+        HAL_Delay(1);
+    }
+    return status;
 }
 
 #define MAX30102_ADDR_HAL (0x57U << 1)
@@ -828,7 +921,8 @@ enum
     OLED_O,
     OLED_L,
     OLED_D,
-    OLED_COLON
+    OLED_COLON,
+    OLED_R
 };
 
 static const uint8_t oled_glyphs[][5] = {
@@ -858,7 +952,8 @@ static const uint8_t oled_glyphs[][5] = {
     {0x3E, 0x41, 0x41, 0x41, 0x3E}, /* O */
     {0x7F, 0x40, 0x40, 0x40, 0x40}, /* L */
     {0x7F, 0x41, 0x41, 0x22, 0x1C}, /* D */
-    {0x00, 0x36, 0x36, 0x00, 0x00}  /* Colon */
+    {0x00, 0x36, 0x36, 0x00, 0x00}, /* Colon */
+    {0x7F, 0x09, 0x19, 0x29, 0x46}  /* R */
 };
 
 static uint8_t OLED_WriteCells(uint8_t column, uint8_t page,
@@ -947,6 +1042,11 @@ static void OLED_UpdateControls(uint32_t now)
     static const uint8_t base_label[] = {OLED_B, OLED_A, OLED_S, OLED_E};
     static const uint8_t manual_label[] = {OLED_M, OLED_A, OLED_N, OLED_BLANK};
     static const uint8_t interval_label[] = {OLED_I, OLED_N, OLED_T, OLED_BLANK};
+    static const uint8_t pattern_cells[BOWL_PATTERN_COUNT][3] = {
+        {OLED_L, OLED_BLANK, OLED_BLANK},
+        {OLED_R, OLED_BLANK, OLED_BLANK},
+        {OLED_A, OLED_L, OLED_T}
+    };
     static const uint8_t pause_cells[] = {
         OLED_P, OLED_A, OLED_U, OLED_S, OLED_E,
         OLED_BLANK, OLED_BLANK, OLED_BLANK, OLED_BLANK, OLED_BLANK, OLED_BLANK, OLED_BLANK
@@ -1019,6 +1119,16 @@ static void OLED_UpdateControls(uint32_t now)
         {
             oled_displayed.seconds = seconds;
             oled_displayed.timer_setting = servo_timer_setting;
+        }
+        return;
+    }
+
+    if (oled_displayed.pattern != (uint8_t)bowl_pattern)
+    {
+        last_attempt_ms = now;
+        if (OLED_WriteCells(104U, 4U, pattern_cells[bowl_pattern], sizeof(pattern_cells[0])))
+        {
+            oled_displayed.pattern = (uint8_t)bowl_pattern;
         }
     }
 }
@@ -1158,7 +1268,8 @@ static void OLED_Start(void)
     oled_displayed = (OLED_DisplayState){
         .bpm = UINT16_MAX,
         .interval_ms = UINT32_MAX,
-        .seconds = UINT16_MAX
+        .seconds = UINT16_MAX,
+        .pattern = UINT8_MAX
     };
     oled_addr7 = 0U;
     oled_status = HAL_ERROR;
@@ -1312,15 +1423,6 @@ static uint32_t Servo_GetInterval(void)
     return interval_ms >= SERVO_MIN_INTERVAL_MS ? interval_ms : SERVO_MIN_INTERVAL_MS;
 }
 
-static void Servo_MoveToReady(uint16_t ticks)
-{
-    pca_status = PCA9685_SetCH0(ticks);
-    if (pca_status == HAL_OK)
-    {
-        servo_ready_ticks = ticks;
-    }
-}
-
 static void Servo_Update(uint32_t now)
 {
     const uint8_t ir_available = ir_read_status == HAL_OK &&
@@ -1332,13 +1434,12 @@ static void Servo_Update(uint32_t now)
     {
         servo_interval_ms = 0U;
         servo_timing_active = 0U;
-        if (ir_available && now - pca_last_attempt_ms >= PCA_RETRY_INTERVAL_MS)
+        if (now - pca_last_attempt_ms >= PCA_RETRY_INTERVAL_MS)
         {
-            pca_status = PCA9685_StartCH0(SERVO_REST_TICKS);
+            pca_status = PCA9685_StartOutputs();
             if (pca_status == HAL_OK)
             {
-                servo_extended = 0U;
-                servo_ready_ticks = SERVO_REST_TICKS;
+                servo_striking_channel = SERVO_CHANNEL_COUNT;
                 pca_recovery_successes++;
             }
         }
@@ -1346,30 +1447,52 @@ static void Servo_Update(uint32_t now)
     }
 
     const uint32_t interval_ms = Servo_GetInterval();
-    if (servo_interval_ms != interval_ms)
-    {
-        servo_interval_ms = interval_ms;
-    }
+    servo_interval_ms = interval_ms;
     if (interval_ms == 0U)
     {
         servo_timing_active = 0U;
     }
 
-    const uint16_t ready_ticks = interval_ms == 0U ? SERVO_REST_TICKS : servo_swing_start_ticks;
-    if (servo_extended)
+    uint16_t ready_ticks[SERVO_CHANNEL_COUNT] = {
+        servo_travel[SERVO_LEFT].park_ticks,
+        servo_right_engaged ? servo_travel[SERVO_RIGHT].park_ticks : 0U
+    };
+    if (interval_ms != 0U)
     {
-        if (interval_ms == 0U || now - servo_last_strike_ms >= SERVO_RETURN_DELAY_MS)
+        if (bowl_pattern != BOWL_RIGHT)
         {
-            Servo_MoveToReady(ready_ticks);
-            servo_extended = 0U;
+            ready_ticks[SERVO_LEFT] = servo_travel[SERVO_LEFT].start_ticks[strike_amplitude];
+        }
+        if (bowl_pattern != BOWL_LEFT)
+        {
+            ready_ticks[SERVO_RIGHT] = servo_travel[SERVO_RIGHT].start_ticks[strike_amplitude];
+        }
+    }
+
+    if (servo_striking_channel != SERVO_CHANNEL_COUNT)
+    {
+        if (!servo_timing_active || now - servo_last_strike_ms >= SERVO_RETURN_DELAY_MS)
+        {
+            pca_status = PCA9685_WriteChannel(servo_striking_channel, ready_ticks[servo_striking_channel]);
+            if (pca_status == HAL_OK)
+            {
+                servo_striking_channel = SERVO_CHANNEL_COUNT;
+            }
         }
         return;
     }
-    if (servo_ready_ticks != ready_ticks)
+
+    for (ServoChannel channel = SERVO_LEFT; channel < SERVO_CHANNEL_COUNT; channel++)
     {
-        Servo_MoveToReady(ready_ticks);
-        servo_timing_active = 0U;
-        return;
+        if (servo_position_ticks[channel] != ready_ticks[channel])
+        {
+            pca_status = PCA9685_WriteChannel(channel, ready_ticks[channel]);
+            servo_timing_active = 0U;
+            if (pca_status != HAL_OK)
+            {
+                return;
+            }
+        }
     }
     if (interval_ms == 0U)
     {
@@ -1384,11 +1507,17 @@ static void Servo_Update(uint32_t now)
 
     if (now - servo_last_strike_ms >= interval_ms)
     {
-        pca_status = PCA9685_SetCH0(SERVO_STRIKE_TICKS);
+        const ServoChannel channel = bowl_pattern == BOWL_ALTERNATE ? servo_next_channel :
+                                     (bowl_pattern == BOWL_RIGHT ? SERVO_RIGHT : SERVO_LEFT);
+        pca_status = PCA9685_WriteChannel(channel, servo_travel[channel].strike_ticks);
         if (pca_status == HAL_OK)
         {
             servo_last_strike_ms = HAL_GetTick();
-            servo_extended = 1U;
+            servo_striking_channel = channel;
+            if (bowl_pattern == BOWL_ALTERNATE)
+            {
+                servo_next_channel = channel == SERVO_LEFT ? SERVO_RIGHT : SERVO_LEFT;
+            }
             if (!servo_session_started)
             {
                 servo_session_started = 1U;
@@ -1444,7 +1573,7 @@ int main(void)
 HAL_Delay(100);
 
 OLED_Start();
-pca_status = PCA9685_StartCH0(SERVO_REST_TICKS);
+pca_status = PCA9685_StartOutputs();
 ir_init_status = MAX30102_StartIR();
   /* USER CODE END 2 */
 

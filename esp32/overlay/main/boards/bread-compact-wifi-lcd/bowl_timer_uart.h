@@ -15,6 +15,8 @@
 namespace bowl_voice {
 
 inline constexpr uart_port_t uart_port = UART_NUM_1;
+inline constexpr const char* bowl_patterns[] = {"LEFT", "RIGHT", "ALT"};
+inline constexpr const char* bowl_pattern_labels[] = {"只敲左钵", "只敲右钵", "左右交替敲击"};
 
 inline std::string Exchange(const std::string& command, unsigned timeout_ms = 500U) {
     static std::mutex mutex;
@@ -258,6 +260,29 @@ inline void RegisterBowlTools() {
         [](const PropertyList&) -> ReturnValue {
             const auto reply = Exchange("RATE AUTO");
             return reply == "OK AUTO" ? std::string("已恢复心率自适应模式") : ReplyError(reply);
+        });
+    server.AddTool("self.bowl.set_strike_pattern",
+        "Select which bowl to strike: 1 = left only (只敲左边), 2 = right only (只敲右边), "
+        "3 = alternate left and right (左右交替敲). Keeps the current time and strike interval.",
+        PropertyList({Property("pattern", kPropertyTypeInteger, 1, 3)}),
+        [](const PropertyList& properties) -> ReturnValue {
+            const int index = properties["pattern"].value<int>() - 1;
+            const std::string pattern = bowl_patterns[index];
+            const auto reply = Exchange("BOWL " + pattern);
+            return reply == "OK BOWL " + pattern ?
+                std::string("已切换为") + bowl_pattern_labels[index] : ReplyError(reply);
+        });
+    server.AddTool("self.bowl.get_strike_pattern",
+        "Read whether the device is set to strike only the left bowl, only the right bowl, "
+        "or alternate (现在敲哪个钵，当前敲击方式).",
+        PropertyList(), [](const PropertyList&) -> ReturnValue {
+            const auto reply = Exchange("GET BOWL");
+            for (size_t i = 0; i < sizeof(bowl_patterns) / sizeof(bowl_patterns[0]); ++i) {
+                if (reply == std::string("OK BOWL ") + bowl_patterns[i]) {
+                    return std::string("当前设置为") + bowl_pattern_labels[i];
+                }
+            }
+            return ReplyError(reply);
         });
 
     AddMotionTool(server, "self.bowl.pause_striking",
