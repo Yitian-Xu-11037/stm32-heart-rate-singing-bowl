@@ -1,6 +1,16 @@
-# 基于 STM32 的心率自适应钵音系统
+# 心律禅音 · 心率自适应智能颂钵系统
 
-STM32F407VET6 通过 MAX30102 采集指尖信号并计算心率，通过 PCA9685 驱动两只 MG90S 敲击左右两只钵。OLED 显示心率、实际敲击间隔、定时状态和双钵模式，ESP32-S3 上的小智通过串口接入敲击控制。
+![中间是木质控制箱，两侧是带悬线敲头的颂钵](docs/images/prototype.png)
+
+把手指放在传感器上，系统根据脉搏改变两次敲击之间的等待时间。取得有效读数后，移开手指也能继续聆听。两只颂钵由舵机实际敲响，扬声器负责语音反馈。
+
+[功能介绍](docs/features.pdf) · [操作手册](docs/user-guide.pdf) · [模块资料](docs/modules.pdf) · [测试记录](docs/validation.md) · [结构模型](mechanical/README.md)
+
+## 从脉搏到敲击
+
+![双控制器及传感器、语音和执行模块之间的数据流](docs/images/architecture.png)
+
+STM32F407VET6 通过 MAX30102 采集指尖信号并计算心率，通过 PCA9685 驱动两只 MG90S 敲击左右两只钵。OLED 显示心率、控制器设定的敲击间隔、定时状态和双钵模式，ESP32-S3 上的小智通过串口接入敲击控制。
 
 ## 已实现功能
 
@@ -13,11 +23,11 @@ STM32F407VET6 通过 MAX30102 采集指尖信号并计算心率，通过 PCA9685
 
 ## 接线
 
-![STM32 心率监测与舵机接线图](docs/stm32-wiring.png)
+双钵样机的接线分为两页。图中带星号的外设电源需要对照实物确认。搭建前请先阅读下方供电说明。
 
-[查看面包板孔位图](docs/breadboard-wiring.png)
+[双钵主控与舵机](docs/hardware/stm32-dual.svg) · [小智、音频与彩屏](docs/hardware/esp32-audio.svg) · [完整 PDF](docs/hardware/schematics.pdf) · [引脚表 CSV](docs/hardware/pinout.csv)
 
-上方两张图对应早期单钵接法。双钵版新增一只 MG90S，具体通道、电源、按键和小智串口接法见下表。
+早期单钵版留档：[原型接线](docs/stm32-wiring.png) · [面包板孔位](docs/breadboard-wiring.png)
 
 | 功能 | 接线 |
 | --- | --- |
@@ -28,7 +38,7 @@ STM32F407VET6 通过 MAX30102 采集指尖信号并计算心率，通过 PCA9685
 | 串口参考地 | STM32 `GND` ↔ ESP32-S3 `GND`，串口参数为 115200、8N1 |
 | 左右舵机 | 左 MG90S 接 PCA9685 `CH0`，右 MG90S 接 `CH1`。每只舵机的信号、电源、地分别接通道的 `PWM`、`V+`、`GND` |
 
-PCA9685 的 `VCC` 接 3.3 V 逻辑电源，`V+` 接能带动两只舵机的稳压 5 V 电源，各模块共地。
+PCA9685 的 `VCC` 接 3.3 V 逻辑电源，`V+` 接能带动两只舵机的稳压 5 V 电源，各模块共地。原理图记录了样机从开发板取电的测试接法，尚未验证峰值电流余量。复现时建议单独给舵机供电，先断开开发板到 V+ 的正极线，避免并接两路电源。
 
 ## 工程和复现
 
@@ -42,9 +52,15 @@ PCA9685 的 `VCC` 接 3.3 V 逻辑电源，`V+` 接能带动两只舵机的稳�
 
 `esp32/overlay/` 保存钵音联动所需的源文件。上游是 [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32/tree/add271f0c158a263211c61b8a0e2457b33390c6e)，使用 [MIT 许可证](esp32/overlay/LICENSE)。
 
-1. 检出链接中的上游提交。将 `esp32/overlay/main/` 的内容按原路径复制到上游工程的 `main/` 中。
-2. 使用 ESP-IDF 5.4.2 和 ESP32-S3 目标，选择 `bread-compact-wifi-lcd` 板型与 `ST7789 240×240` 屏幕配置。
-3. 在上游工程的 `main/assets/common/` 放入自备的 Ogg Opus 播报音频，命名为 `bowl_session_finished.ogg`，然后构建。本仓库的语音联动复现需要这份音频。
+1. 检出上面的固定提交，把本仓库 [overlay](esp32/overlay/) 的内容按相对路径合并到上游工程根目录，保留上游其余文件。
+2. 在已配置 ESP-IDF 5.4.2 的终端中，从干净的上游工作目录构建。预设选用 ESP32-S3、bread-compact-wifi-lcd、ST7789 240×240 和简体中文。
+
+```sh
+idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.bowl" set-target esp32s3
+idf.py -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.bowl" build
+```
+
+3. [结束提示音](esp32/overlay/main/assets/common/bowl_session_finished.ogg) 已随覆盖文件提供，内容为“本轮敲击已结束”。替换时保留原文件名和单声道 16 kHz Opus 编码配置。网络配置按上游说明在设备上完成。
 
 ## 演示与调试记录
 
@@ -53,3 +69,8 @@ PCA9685 的 `VCC` 接 3.3 V 逻辑电源，`V+` 接能带动两只舵机的稳�
 放手指测出 BPM，观察自动敲击。移开手指，检查 `HOLD` 和当前节奏。让小智把间隔改成 1.2 秒，确认 `INT` 更新，再设定 1 分钟并观察到时停止和播报。
 
 定时曾出现可复现的问题。设为 5 分钟并运行 30 秒后，通过语音改设 8 分钟，旧版只显示 7 分 30 秒。修正版收到有效的 `TIME` 指令时清零已用时间，实机复测从 8 分钟重新开始。
+
+
+![左右交替演示画面](docs/images/alternating.png)
+
+固定间隔设为 1 秒时，一段录音中 10 次钵声跨度为 9.10 秒，9 个间隔平均约 1.01 秒。[查看测量方法、原始时间标记和局限](docs/validation.md)。本项目验证嵌入式交互与机械控制，尚未开展心率精度对照或治疗效果研究。
